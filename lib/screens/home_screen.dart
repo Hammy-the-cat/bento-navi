@@ -354,7 +354,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         var searchMap = false;
         place = await _pickPlace(places, () => searchMap = true);
         if (!mounted || generation != _searchGeneration) return;
-        if (searchMap) return _searchByQuery(mapOnly: true);
+        if (searchMap) {
+          await _searchByQuery(mapOnly: true);
+          return;
+        }
         if (place == null) {
           setState(() => _loading = false);
           return;

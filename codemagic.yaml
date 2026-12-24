@@ -32,7 +32,8 @@ workflows:
       app_store_connect: bento-navi-asc
 
     environment:
-      flutter: stable
+      # 1.5.0 はローカルと同じ SDK で解析・テスト・署名を行う。
+      flutter: 3.44.4
       xcode: latest
       cocoapods: default
       vars:
