@@ -1,4 +1,77 @@
 import '../models/shop.dart';
+import 'place_directory.dart';
+
+Place _schoolPlace(Map<String, dynamic> row, {bool suggestion = false}) => Place(
+    displayName:
+        '${row['name']}${(row['campus'] as String).isEmpty ? '' : ' ${row['campus']}'}（${row['address']}）',
+    lat: (row['lat'] as num).toDouble(),
+    lon: (row['lon'] as num).toDouble(),
+    requiresConfirmation: suggestion);
+
+Iterable<FacilityEntry> schoolsInArea(
+    List<Map<String, dynamic>> rows, String pref) sync* {
+  for (final row in rows) {
+    if ((row['address'] as String).startsWith(pref)) {
+      yield (place: _schoolPlace(row), type: Facility.school);
+    }
+  }
+}
+
+// Avoid constructing the full fuzzy matching index on the first keystroke.
+List<Place> suggestSchools(
+    List<Map<String, dynamic>> rows, String query, int limit) {
+  final tokens =
+      query.trim().split(RegExp(r'[\s　]+')).map(schoolNameKey).toList();
+  // First test the most specific word against the raw record. Only normalize
+  // the few matching rows, and handle the common 高校 abbreviation up front.
+  tokens.sort((a, b) => b.length.compareTo(a.length));
+  final words = [
+    for (final t in tokens)
+      (
+        key: t,
+        alt: t.endsWith('高校')
+            ? '${t.substring(0, t.length - 2)}高等学校'
+            : t.contains('ケ')
+                ? t.replaceAll('ケ', 'ヶ')
+                : null
+      )
+  ];
+  final exact = <Place>[], partial = <Place>[];
+  rowsLoop:
+  for (final row in rows) {
+    final name = row['name'] as String;
+    final address = row['address'] as String;
+    final aliases = row['aliases'] as List;
+    var matchedName = false;
+    for (final word in words) {
+      final alt = word.alt;
+      if (name.contains(word.key) ||
+          (alt != null && name.contains(alt)) ||
+          (aliases.isNotEmpty &&
+              aliases.any((a) =>
+                  (a as String).contains(word.key) ||
+                  (alt != null && a.contains(alt))))) {
+        matchedName = true;
+      } else if (!address.contains(word.key) &&
+          (alt == null || !address.contains(alt))) {
+        continue rowsLoop;
+      }
+    }
+    if (!matchedName) continue;
+    final names = [
+      schoolNameKey(name),
+      for (final a in aliases) schoolNameKey(a)
+    ];
+    if (!tokens.any((t) => names.any((n) => n.contains(t)))) continue;
+    if (tokens.any((t) => names.any((n) => n == t || _core(n) == t))) {
+      exact.add(_schoolPlace(row));
+    } else if (partial.length < limit) {
+      partial.add(_schoolPlace(row));
+    }
+    if (exact.length == limit) break;
+  }
+  return [...exact, ...partial].take(limit).toList();
+}
 
 String normalizeSchoolText(String value) =>
     String.fromCharCodes(value.runes.map(
@@ -49,13 +122,8 @@ class _School {
   final Map<String, dynamic> row;
   final String address;
   final Set<String> names;
-  Place place({bool suggestion = false}) => Place(
-        displayName:
-            '${row['name']}${(row['campus'] as String).isEmpty ? '' : ' ${row['campus']}'}（${row['address']}）',
-        lat: (row['lat'] as num).toDouble(),
-        lon: (row['lon'] as num).toDouble(),
-        requiresConfirmation: suggestion,
-      );
+  Place place({bool suggestion = false}) =>
+      _schoolPlace(row, suggestion: suggestion);
 }
 
 /// Offline matching keeps geographic constraints even when a name is corrected.

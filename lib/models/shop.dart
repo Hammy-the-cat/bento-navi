@@ -152,12 +152,23 @@ class Place {
   final double lat;
   final double lon;
   final bool requiresConfirmation;
+  final bool isSportsVenue;
+  int get _split =>
+      displayName.endsWith('）') ? displayName.lastIndexOf('（') : -1;
+  String get title =>
+      _split > 0 ? displayName.substring(0, _split) : displayName;
+  String get address => _split > 0
+      ? displayName.substring(_split + 1, displayName.length - 1)
+      : '';
+  String get locationKey =>
+      '${lat.toStringAsFixed(6)},${lon.toStringAsFixed(6)}';
 
   const Place({
     required this.displayName,
     required this.lat,
     required this.lon,
     this.requiresConfirmation = false,
+    this.isSportsVenue = false,
   });
 }
 

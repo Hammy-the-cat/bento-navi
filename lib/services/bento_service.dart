@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:flutter/foundation.dart' show kIsWeb, Listenable;
+import 'package:flutter/foundation.dart' show compute, kIsWeb, Listenable;
 import 'package:http/http.dart' as http;
 import 'package:flutter/services.dart' show rootBundle;
 
@@ -10,6 +10,8 @@ import '../models/catalog_shop.dart';
 import 'catalog_store.dart';
 import 'school_store.dart';
 import 'school_search.dart';
+import 'venue_search.dart';
+import 'place_directory.dart';
 
 /// Nominatimの利用規約では、アプリを識別できるUser-Agentが必須。
 /// ライブラリ既定のUser-Agent(Dart/x.y (dart:io))は403で拒否されるため、
@@ -94,6 +96,7 @@ class BentoService {
   }
 
   Future<void> warmUp() async {
+    unawaited(_sportsIndex());
     await Future.wait([_loadCuratedData(), _schools.load()]);
     unawaited(_schools.refresh());
   }
@@ -102,7 +105,42 @@ class BentoService {
   final _shopCacheTimes = <String, DateTime>{};
   final _placeCache = <String, List<Place>>{};
   Future<List<dynamic>>? _venueLoading;
+  Future<VenueSearch?>? _sportsLoading;
+  Future<VenueSearch?> _sportsIndex() => _sportsLoading ??= _loadSports();
+
+  Future<VenueSearch?> _loadSports() async {
+    try {
+      return await rootBundle.loadStructuredData<VenueSearch>(
+          'assets/sports.json', (data) => compute(VenueSearch.new, data));
+    } catch (_) {
+      // Web clients may have an older asset cache. Keep map search available.
+      _sportsLoading = null;
+      return null;
+    }
+  }
+
   Future<void> _geocodeQueue = Future.value();
+  Future<List<Place>> suggestPlaces(String input) async {
+    final query = input.replaceAll('　', ' ').trim();
+    if (venueKey(query).length < 2 || query.length > 100) return [];
+    final sports = (await _sportsIndex())?.suggest(query, 5) ?? [];
+    final schoolQuery = isSchoolQuery(query);
+    if (sports.isNotEmpty && !schoolQuery && venueKey(query).length > 2) {
+      return sports;
+    }
+    final schools = suggestSchools(await _schools.load(), query, 5);
+    if (schoolQuery) return [...schools, ...sports].take(5).toList();
+    return [...sports.take(3), ...schools, ...sports.skip(3)].take(5).toList();
+  }
+
+  Future<Map<String, List<FacilityEntry>>> facilities(String pref) async {
+    final directory = await PlaceDirectory.load();
+    final sports = await _sportsIndex();
+    final schools = await _schools.load();
+    return directory.group(
+        pref, [...?sports?.inArea(pref), ...schoolsInArea(schools, pref)]);
+  }
+
   DateTime? _lastGeocodeRequest;
   int _requestGeneration = 0;
 
@@ -180,19 +218,25 @@ class BentoService {
   /// 会場名・住所から候補地点を検索する。
   /// Nominatimは「県名+施設名」の連結クエリに弱いため、
   /// 見つからない場合はクエリを段階的に変形して再検索する。
-  Future<List<Place>> geocode(String query) async {
+  Future<List<Place>> geocode(String query, {bool mapOnly = false}) async {
     final generation = _requestGeneration;
     final normalized =
         query.replaceAll('　', ' ').replaceAll(RegExp(r'\s+'), ' ').trim();
     if (normalized.isEmpty) return [];
-    final known = await _knownVenues(normalized);
-    if (generation != _requestGeneration) throw StateError('検索が切り替わりました');
-    if (known.isNotEmpty) return known;
-    if (isSchoolQuery(normalized)) {
-      _schoolSearch ??= SchoolSearch(await _schools.load());
+    if (!mapOnly) {
+      final known = await _knownVenues(normalized);
       if (generation != _requestGeneration) throw StateError('検索が切り替わりました');
-      final schools = _schoolSearch!.search(normalized);
-      if (schools.isNotEmpty) return schools;
+      if (known.isNotEmpty) return known;
+      if (isSchoolQuery(normalized)) {
+        _schoolSearch ??= SchoolSearch(await _schools.load());
+        if (generation != _requestGeneration) throw StateError('検索が切り替わりました');
+        final schools = _schoolSearch!.search(normalized);
+        if (schools.isNotEmpty) return schools;
+      }
+      final sports = await _sportsIndex();
+      if (generation != _requestGeneration) throw StateError('検索が切り替わりました');
+      final venues = sports?.search(normalized) ?? [];
+      if (venues.isNotEmpty) return venues;
     }
     final cached = _placeCache[normalized];
     if (cached != null) return List<Place>.of(cached);
@@ -243,19 +287,13 @@ class BentoService {
       }
       List<Place> places;
       try {
-        places = await _geocodeOnce(attempt, deadline, generation);
+        places = await _geocodeOnce(attempt, deadline, generation, normalized);
       } catch (error) {
         lastError = error;
         continue;
       }
-      // 都道府県だけの一致で、別の学校・施設を採用しない。
-      final facilityTokens =
-          tokens.where((t) => _facilityKeywords.any(t.contains)).toList();
       places = places
           .where((p) => matchesSchoolQuery(normalized, p.displayName))
-          .where((p) => facilityTokens.every((t) => p.displayName
-              .replaceAll(' ', '')
-              .contains(t.replaceAll(' ', ''))))
           .toList();
       if (places.isEmpty) {
         fallback ??= [];
@@ -279,7 +317,7 @@ class BentoService {
   }
 
   Future<List<Place>> _geocodeOnce(
-      String query, DateTime deadline, int generation) async {
+      String query, DateTime deadline, int generation, String original) async {
     final previous = _geocodeQueue;
     final done = Completer<void>();
     _geocodeQueue = done.future;
@@ -299,6 +337,7 @@ class BentoService {
       final remaining = deadline.difference(DateTime.now());
       return await _geocodeRequest(
           query,
+          original,
           remaining < const Duration(seconds: 4)
               ? remaining
               : const Duration(seconds: 4));
@@ -307,7 +346,8 @@ class BentoService {
     }
   }
 
-  Future<List<Place>> _geocodeRequest(String query, Duration timeout) async {
+  Future<List<Place>> _geocodeRequest(
+      String query, String original, Duration timeout) async {
     final uri = Uri.parse(_nominatimBase).replace(
       queryParameters: {
         'q': query,
@@ -315,6 +355,7 @@ class BentoService {
         'limit': '5',
         'countrycodes': 'jp',
         'accept-language': 'ja',
+        'namedetails': '1',
       },
     );
     final res = await _request(uri, timeout);
@@ -322,15 +363,22 @@ class BentoService {
       throw Exception('場所の検索に失敗しました (HTTP ${res.statusCode})');
     }
     final list = jsonDecode(utf8.decode(res.bodyBytes)) as List<dynamic>;
-    return list
-        .map(
-          (e) => Place(
-            displayName: e['display_name'] as String? ?? '不明な場所',
-            lat: double.parse(e['lat'] as String),
-            lon: double.parse(e['lon'] as String),
-          ),
-        )
-        .toList();
+    final result = <Place>[];
+    for (final e in list) {
+      final display = e['display_name'] as String? ?? '不明な場所';
+      final names = e['namedetails'];
+      final aliases =
+          names is Map ? names.values.whereType<String>() : const <String>[];
+      final match =
+          matchMapVenue(original, display, aliases, _facilityKeywords);
+      if (match == null) continue;
+      result.add(Place(
+          displayName: display,
+          lat: double.parse(e['lat'] as String),
+          lon: double.parse(e['lon'] as String),
+          requiresConfirmation: match));
+    }
+    return result;
   }
 
   int _score(Place p, List<String> tokens) {
@@ -490,11 +538,18 @@ out center tags;
     if (generation != _requestGeneration) throw StateError('検索が切り替わりました');
     shops.sort((a, b) => a.distanceMeters.compareTo(b.distanceMeters));
     final merged = <Shop>[...curated];
+    final byName = <String, List<Shop>>{};
+    for (final shop in curated) {
+      (byName[_normalizeName(shop.name)] ??= []).add(shop);
+    }
     for (final shop in shops) {
-      final duplicate = merged.any((other) =>
-          _normalizeName(other.name) == _normalizeName(shop.name) &&
-          haversineMeters(other.lat, other.lon, shop.lat, shop.lon) < 60);
-      if (!duplicate) merged.add(shop);
+      final group = byName[_normalizeName(shop.name)] ??= [];
+      if (group.any((other) =>
+          haversineMeters(other.lat, other.lon, shop.lat, shop.lon) < 60)) {
+        continue;
+      }
+      merged.add(shop);
+      group.add(shop);
     }
     merged.sort((a, b) => a.distanceMeters.compareTo(b.distanceMeters));
     if (_shopCache.length >= 30) {
